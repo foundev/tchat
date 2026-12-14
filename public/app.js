@@ -531,13 +531,15 @@ function renderMessageHtml(msg, idx, total) {
   }
 
   // Assistant message
+  const isActivelyThinking = isMsgStreaming && !msg.content && Boolean(msg.thinking && msg.thinking.trim());
   const thinkingHtml =
     msg.thinking && msg.thinking.trim()
       ? `
-        <details class="panel">
+        <details class="panel"${isActivelyThinking ? ' open' : ''}>
           <summary>
-            ${icon('brain', 14)}
-            <span class="panel-summary-text">${isMsgStreaming && !msg.content ? 'Thinking…' : 'Thought process'}</span>
+            ${isActivelyThinking ? icon('refresh', 14, 'spin') : icon('brain', 14)}
+            <span class="panel-summary-text">${isActivelyThinking ? 'Thinking…' : 'Thought process'}</span>
+            <span class="panel-summary-meta">${msg.thinking.trim().length.toLocaleString()} chars</span>
           </summary>
           <div class="panel-body">${escapeHtml(msg.thinking)}</div>
         </details>
@@ -545,11 +547,12 @@ function renderMessageHtml(msg, idx, total) {
       : '';
 
   const toolsHtml = (msg.toolActivities || []).map(renderToolActivityHtml).join('');
+  const anyToolRunning = (msg.toolActivities || []).some((a) => a.status === 'running');
 
   const contentHtml = msg.content
     ? `<div class="markdown">${renderMarkdown(msg.content)}</div>`
-    : isMsgStreaming && !thinkingHtml && !toolsHtml
-      ? `<div class="status-line">${icon('refresh', 14, 'spin')}<span>${escapeHtml(msg.statusText || 'Connecting to Ollama…')}</span></div>`
+    : isMsgStreaming && !anyToolRunning && !isActivelyThinking
+      ? `<div class="status-line">${icon('refresh', 14, 'spin')}<span>${escapeHtml(msg.statusText || `Waiting for ${msg.model || 'Ollama'}…`)}</span></div>`
       : '';
 
   const errorHtml = msg.error
@@ -1518,6 +1521,9 @@ async function runChatStream({ content, attachments = [], regenerate = false, tr
         } else if (evt.type === 'tool_end') {
           const i = assistantMsg.toolActivities.findIndex((a) => a.id === evt.activity.id);
           if (i >= 0) assistantMsg.toolActivities[i] = evt.activity;
+          if (!assistantMsg.toolActivities.some((a) => a.status === 'running')) {
+            assistantMsg.statusText = `Reading tool results with ${state.selectedModel}…`;
+          }
           renderCanvas(true);
         } else if (evt.type === 'sources') {
           assistantMsg.sources = evt.sources;

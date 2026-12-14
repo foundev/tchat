@@ -1,46 +1,9 @@
 import crypto from 'node:crypto';
-import type {
-  AppSettings,
-  ChatMessage,
-  ChatStreamEvent,
-  MessageStats,
-  SearchMode,
-  SearchResultItem,
-  ToolActivity,
-} from '../shared/types.js';
 import { readNdjsonStream } from './ollama.js';
-import { fetchWebpage, getCurrentTimeInfo, performWebSearch } from './search.js';
+import { getCurrentTimeInfo, performWebSearch } from './search.js';
+import { extractWebpage, extractWebpages } from './extract.js';
+import { loadAttachmentImageBase64 } from './attachments.js';
 import { normalizeOllamaUrl } from './storage.js';
-
-interface OllamaToolCall {
-  function: {
-    name: string;
-    arguments: Record<string, unknown> | string;
-  };
-}
-
-interface OllamaWireMessage {
-  role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string;
-  tool_calls?: OllamaToolCall[];
-  tool_name?: string;
-}
-
-interface OllamaChatChunk {
-  model?: string;
-  message?: {
-    role?: string;
-    content?: string;
-    thinking?: string;
-    tool_calls?: OllamaToolCall[];
-  };
-  done?: boolean;
-  error?: string;
-  eval_count?: number;
-  prompt_eval_count?: number;
-  eval_duration?: number;
-  total_duration?: number;
-}
 
 const MAX_TOOL_ROUNDS = 5;
 
@@ -54,10 +17,7 @@ const OLLAMA_TOOLS = [
       parameters: {
         type: 'object',
         properties: {
-          query: {
-            type: 'string',
-            description: 'The search query string to look up on the web.',
-          },
+          query: { type: 'string', description: 'The search query string to look up on the web.' },
           max_results: {
             type: 'number',
             description: 'Optional maximum number of search results to return (1 to 8).',
@@ -72,13 +32,15 @@ const OLLAMA_TOOLS = [
     function: {
       name: 'fetch_webpage',
       description:
-        'Fetch and extract readable text content from a specific public webpage URL (for example, a link returned by web_search or provided by the user).',
+        'Extract clean structured Markdown, tables, or links from a single public webpage URL.',
       parameters: {
         type: 'object',
         properties: {
-          url: {
+          url: { type: 'string', description: 'The full http:// or https:// URL to extract.' },
+          focus: {
             type: 'string',
-            description: 'The full http:// or https:// URL to fetch and read.',
+            enum: ['markdown', 'links', 'tables'],
+            description: 'What to extract: "markdown" (default), "tables", or "links".',
           },
         },
         required: ['url'],
@@ -88,29 +50,47 @@ const OLLAMA_TOOLS = [
   {
     type: 'function',
     function: {
-      name: 'get_current_time',
-      description: 'Get the current local date, time, and timezone.',
+      name: 'extract_webpages',
+      description:
+        'Extract clean Markdown content from multiple public URLs (up to 5) in parallel. Ideal after web_search to compare several sources.',
       parameters: {
         type: 'object',
-        properties: {},
+        properties: {
+          urls: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Array of 1 to 5 public http:// or https:// URLs to extract.',
+          },
+          focus: {
+            type: 'string',
+            enum: ['markdown', 'links', 'tables'],
+            description: 'Optional extraction mode ("markdown", "links", or "tables").',
+          },
+        },
+        required: ['urls'],
       },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_current_time',
+      description: 'Get the current local date, time, and timezone.',
+      parameters: { type: 'object', properties: {} },
     },
   },
 ];
 
-/**
- * Splits inline <think>...</think> tags from streamed model content into
- * separate thinking and visible content deltas.
- */
 export class ThinkTagStreamParser {
-  private inThink = false;
-  private carry = '';
+  constructor() {
+    this.inThink = false;
+    this.carry = '';
+  }
 
-  push(chunk: string): { content: string; thinking: string } {
+  push(chunk) {
     if (!chunk) return { content: '', thinking: '' };
     let data = this.carry + chunk;
     this.carry = '';
-
     let content = '';
     let thinking = '';
 
@@ -153,7 +133,7 @@ export class ThinkTagStreamParser {
     return { content, thinking };
   }
 
-  flush(): { content: string; thinking: string } {
+  flush() {
     if (!this.carry) return { content: '', thinking: '' };
     const rest = this.carry;
     this.carry = '';
@@ -161,18 +141,17 @@ export class ThinkTagStreamParser {
   }
 }
 
-function trailingPrefixMatch(text: string, tag: string): number {
+function trailingPrefixMatch(text, tag) {
   const maxLen = Math.min(text.length, tag.length - 1);
   for (let len = maxLen; len >= 1; len--) {
-    if (text.endsWith(tag.slice(0, len))) {
-      return len;
-    }
+    if (text.endsWith(tag.slice(0, len))) return len;
   }
   return 0;
 }
 
-export function shouldAutoSearchFallback(prompt: string): boolean {
-  const trimmed = prompt.trim();
+export function shouldAutoSearchFallback(prompt, hasAttachments = false) {
+  if (hasAttachments) return false;
+  const trimmed = String(prompt || '').trim();
   if (trimmed.length < 8) return false;
   const greetingOnly =
     /^(hi|hello|hey|yo|sup|thanks|thank you|ok|okay|cool|nice|good morning|good evening|bye)[!.\s]*$/i;
@@ -180,8 +159,8 @@ export function shouldAutoSearchFallback(prompt: string): boolean {
   return true;
 }
 
-export function isToolsUnsupportedError(message: string): boolean {
-  const lower = message.toLowerCase();
+export function isToolsUnsupportedError(message) {
+  const lower = String(message || '').toLowerCase();
   return (
     lower.includes('does not support tools') ||
     lower.includes('tools are not supported') ||
@@ -190,30 +169,77 @@ export function isToolsUnsupportedError(message: string): boolean {
   );
 }
 
-export interface RunChatOptions {
-  chatId: string;
-  model: string;
-  history: ChatMessage[];
-  settings: AppSettings;
-  searchMode: SearchMode;
-  onEvent: (event: ChatStreamEvent) => void;
-  signal?: AbortSignal;
+export function formatDocumentAttachmentsContext(attachments) {
+  const docs = (attachments || []).filter((a) => a.kind === 'document' && a.extractedText);
+  if (docs.length === 0) return '';
+
+  return docs
+    .map((doc) => {
+      const metaParts = [];
+      if (doc.pageCount) metaParts.push(`${doc.pageCount} page${doc.pageCount === 1 ? '' : 's'}`);
+      if (doc.charCount) metaParts.push(`${doc.charCount.toLocaleString()} chars`);
+      const meta = metaParts.length > 0 ? ` (${metaParts.join(', ')})` : '';
+      return `[Attached file: ${doc.name}${meta}]\n${doc.extractedText}\n[/Attached file: ${doc.name}]`;
+    })
+    .join('\n\n');
 }
 
-export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessage> {
-  const { chatId, model, history, settings, searchMode, onEvent, signal } = options;
+async function buildOllamaWireHistory(history) {
+  const wire = [];
+
+  for (const msg of history) {
+    if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+
+    let content = msg.content || '';
+    let images;
+
+    if (msg.role === 'user' && Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+      const docBlock = formatDocumentAttachmentsContext(msg.attachments);
+      if (docBlock) {
+        content = content.trim()
+          ? `${content.trim()}\n\n${docBlock}`
+          : `Please analyze the attached file(s):\n\n${docBlock}`;
+      } else if (!content.trim()) {
+        content = 'Please analyze the attached image(s).';
+      }
+
+      const imageAttachments = msg.attachments.filter((a) => a.kind === 'image');
+      if (imageAttachments.length > 0) {
+        const loaded = await Promise.all(
+          imageAttachments.map((img) => loadAttachmentImageBase64(img.id)),
+        );
+        const valid = loaded.filter(Boolean);
+        if (valid.length > 0) images = valid;
+      }
+    }
+
+    wire.push({ role: msg.role, content, ...(images ? { images } : {}) });
+  }
+
+  return wire;
+}
+
+export async function runAgenticChat({
+  chatId,
+  model,
+  history,
+  settings,
+  searchMode,
+  onEvent,
+  signal,
+}) {
   const messageId = crypto.randomUUID();
   const host = normalizeOllamaUrl(settings.ollamaBaseUrl);
 
-  const toolActivities: ToolActivity[] = [];
-  const collectedSources: SearchResultItem[] = [];
+  const toolActivities = [];
+  const collectedSources = [];
   let accumulatedContent = '';
   let accumulatedThinking = '';
-  let finalStats: MessageStats | undefined;
+  let finalStats;
 
   onEvent({ type: 'meta', chatId, messageId, model });
 
-  const addSources = (items: SearchResultItem[]) => {
+  const addSources = (items) => {
     const existing = new Set(collectedSources.map((s) => s.url));
     let added = false;
     for (const item of items) {
@@ -223,37 +249,28 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
         added = true;
       }
     }
-    if (added) {
-      onEvent({ type: 'sources', sources: [...collectedSources] });
-    }
+    if (added) onEvent({ type: 'sources', sources: [...collectedSources] });
   };
 
-  const buildSystemPrompt = (extraContext?: string) => {
+  const buildSystemPrompt = (extraContext) => {
     const timeInfo = getCurrentTimeInfo();
     const parts = [
-      settings.systemPrompt.trim(),
+      (settings.systemPrompt || '').trim(),
       `Current local date & time: ${timeInfo.local} (${timeInfo.timezone}).`,
     ];
-    if (extraContext) {
-      parts.push(extraContext);
-    }
+    if (extraContext) parts.push(extraContext);
     return parts.filter(Boolean).join('\n\n');
   };
 
-  const baseHistory: OllamaWireMessage[] = history
-    .filter((m) => m.role === 'user' || m.role === 'assistant')
-    .map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
+  const baseHistory = await buildOllamaWireHistory(history);
+  const latestUserMsg = [...history].reverse().find((m) => m.role === 'user');
+  const latestUserPrompt = latestUserMsg?.content?.trim() || '';
+  const latestHasAttachments = Boolean(latestUserMsg?.attachments?.length);
 
-  const latestUserPrompt =
-    [...history].reverse().find((m) => m.role === 'user')?.content?.trim() || '';
-
-  const runSearchAugmented = async (reason?: string) => {
+  const runSearchAugmented = async (reason) => {
     let searchContext = '';
     if (latestUserPrompt) {
-      const activity: ToolActivity = {
+      const activity = {
         id: crypto.randomUUID(),
         name: 'web_search',
         status: 'running',
@@ -278,10 +295,7 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
 
         if (res.results.length > 0) {
           const formatted = res.results
-            .map(
-              (r, idx) =>
-                `[${idx + 1}] ${r.title}\nURL: ${r.url}\nSnippet: ${r.snippet}`,
-            )
+            .map((r, idx) => `[${idx + 1}] ${r.title}\nURL: ${r.url}\nSnippet: ${r.snippet}`)
             .join('\n\n');
           searchContext =
             `Web search results for the user's latest message are provided below. Use them to give an accurate, grounded answer and cite relevant sources as markdown links [Title](URL).\n\n${formatted}`;
@@ -294,11 +308,9 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
       }
     }
 
-    if (reason) {
-      onEvent({ type: 'meta', chatId, messageId, model, fallbackMode: reason });
-    }
+    if (reason) onEvent({ type: 'meta', chatId, messageId, model, fallbackMode: reason });
 
-    const messages: OllamaWireMessage[] = [
+    const messages = [
       { role: 'system', content: buildSystemPrompt(searchContext) },
       ...baseHistory,
     ];
@@ -325,10 +337,7 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
   if (searchMode === 'always') {
     await runSearchAugmented();
   } else if (searchMode === 'off') {
-    const messages: OllamaWireMessage[] = [
-      { role: 'system', content: buildSystemPrompt() },
-      ...baseHistory,
-    ];
+    const messages = [{ role: 'system', content: buildSystemPrompt() }, ...baseHistory];
     const round = await streamSingleOllamaRound({
       host,
       model,
@@ -347,16 +356,12 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
     });
     finalStats = round.stats;
   } else {
-    // searchMode === 'auto' -> native Ollama tool calling with graceful fallback
-    const messages: OllamaWireMessage[] = [
-      { role: 'system', content: buildSystemPrompt() },
-      ...baseHistory,
-    ];
+    const messages = [{ role: 'system', content: buildSystemPrompt() }, ...baseHistory];
 
     for (let roundIdx = 0; roundIdx < MAX_TOOL_ROUNDS; roundIdx++) {
       if (signal?.aborted) break;
 
-      let roundResult: OllamaRoundResult;
+      let roundResult;
       try {
         roundResult = await streamSingleOllamaRound({
           host,
@@ -377,9 +382,7 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         if (roundIdx === 0 && isToolsUnsupportedError(errMsg)) {
-          // Selected Ollama model doesn't support native function calling:
-          // fall back seamlessly to Search-Augmented Generation or standard chat.
-          if (shouldAutoSearchFallback(latestUserPrompt)) {
+          if (shouldAutoSearchFallback(latestUserPrompt, latestHasAttachments)) {
             await runSearchAugmented('search-augmented');
           } else {
             onEvent({ type: 'meta', chatId, messageId, model, fallbackMode: 'standard' });
@@ -407,24 +410,19 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
       }
 
       finalStats = roundResult.stats;
+      if (!roundResult.toolCalls.length || signal?.aborted) break;
 
-      if (!roundResult.toolCalls.length || signal?.aborted) {
-        break;
-      }
-
-      // Append assistant turn with tool_calls for the next Ollama round
       messages.push({
         role: 'assistant',
         content: roundResult.rawContent,
         tool_calls: roundResult.toolCalls,
       });
 
-      // Execute each requested tool call
       for (const tc of roundResult.toolCalls) {
         if (signal?.aborted) break;
         const fnName = tc.function?.name || 'unknown';
         const args = parseToolArgs(tc.function?.arguments);
-        const activity: ToolActivity = {
+        const activity = {
           id: crypto.randomUUID(),
           name: fnName,
           status: 'running',
@@ -448,19 +446,16 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
             activity.summary = `Found ${searchRes.results.length} result${searchRes.results.length === 1 ? '' : 's'} via ${searchRes.providerUsed}`;
             addSources(searchRes.results);
 
-            if (searchRes.results.length === 0) {
-              toolOutputForModel = `No web search results found for query: "${query}".`;
-            } else {
-              toolOutputForModel = searchRes.results
-                .map(
-                  (r, i) =>
-                    `[${i + 1}] ${r.title}\nURL: ${r.url}\nSnippet: ${r.snippet}`,
-                )
-                .join('\n\n');
-            }
+            toolOutputForModel =
+              searchRes.results.length === 0
+                ? `No web search results found for query: "${query}".`
+                : searchRes.results
+                    .map((r, i) => `[${i + 1}] ${r.title}\nURL: ${r.url}\nSnippet: ${r.snippet}`)
+                    .join('\n\n');
           } else if (fnName === 'fetch_webpage') {
             const url = String(args.url ?? '').trim();
-            const page = await fetchWebpage(url, 8000, signal);
+            const focus = parseFocus(args.focus);
+            const page = await extractWebpage(url, settings, { focus, signal });
             activity.status = 'completed';
             activity.durationMs = Date.now() - started;
             activity.fetchedPage = {
@@ -468,16 +463,68 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
               title: page.title,
               excerpt: page.excerpt,
               charCount: page.charCount,
+              provider: page.providerUsed,
+              byline: page.byline,
             };
-            activity.summary = `Read "${page.title}" (${page.charCount.toLocaleString()} chars)`;
-            addSources([
-              {
-                title: page.title,
-                url: page.url,
-                snippet: page.excerpt,
-              },
-            ]);
-            toolOutputForModel = `Title: ${page.title}\nURL: ${page.url}\n\nContent:\n${page.content}`;
+            activity.summary = `Extracted "${page.title}" (${page.charCount.toLocaleString()} chars · ${page.providerUsed})`;
+            addSources([{ title: page.title, url: page.url, snippet: page.excerpt }]);
+            toolOutputForModel = [
+              `Title: ${page.title}`,
+              page.byline ? `Author: ${page.byline}` : '',
+              `URL: ${page.url}`,
+              `Extractor: ${page.providerUsed}`,
+              '',
+              page.content,
+            ]
+              .filter(Boolean)
+              .join('\n');
+          } else if (fnName === 'extract_webpages') {
+            const rawUrls = Array.isArray(args.urls)
+              ? args.urls.map((u) => String(u ?? '').trim()).filter(Boolean)
+              : [];
+            const focus = parseFocus(args.focus);
+            const batch = await extractWebpages(rawUrls, settings, { focus, signal });
+            const summaries = [];
+            const newSources = [];
+            const outputBlocks = [];
+            let successCount = 0;
+
+            for (const item of batch) {
+              if (item.ok && item.page) {
+                successCount++;
+                summaries.push({
+                  url: item.page.url,
+                  title: item.page.title,
+                  excerpt: item.page.excerpt,
+                  charCount: item.page.charCount,
+                  provider: item.page.providerUsed,
+                  byline: item.page.byline,
+                });
+                newSources.push({
+                  title: item.page.title,
+                  url: item.page.url,
+                  snippet: item.page.excerpt,
+                });
+                outputBlocks.push(`## ${item.page.title}\nURL: ${item.page.url}\n\n${item.page.content}`);
+              } else {
+                summaries.push({
+                  url: item.url,
+                  title: item.url,
+                  excerpt: '',
+                  charCount: 0,
+                  error: item.error || 'Failed to extract',
+                });
+                outputBlocks.push(`## ${item.url}\nError: ${item.error || 'Extraction failed'}`);
+              }
+            }
+
+            activity.status = successCount > 0 ? 'completed' : 'error';
+            activity.durationMs = Date.now() - started;
+            activity.extractedPages = summaries;
+            activity.summary = `Extracted ${successCount}/${batch.length} page${batch.length === 1 ? '' : 's'}`;
+            if (successCount === 0) activity.error = 'All URL extractions failed';
+            if (newSources.length > 0) addSources(newSources);
+            toolOutputForModel = outputBlocks.join('\n\n---\n\n') || 'No URLs provided.';
           } else if (fnName === 'get_current_time') {
             const time = getCurrentTimeInfo();
             activity.status = 'completed';
@@ -496,16 +543,12 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
         }
 
         onEvent({ type: 'tool_end', activity: { ...activity } });
-        messages.push({
-          role: 'tool',
-          tool_name: fnName,
-          content: toolOutputForModel,
-        });
+        messages.push({ role: 'tool', tool_name: fnName, content: toolOutputForModel });
       }
     }
   }
 
-  const assistantMessage: ChatMessage = {
+  const assistantMessage = {
     id: messageId,
     role: 'assistant',
     content: accumulatedContent.trim(),
@@ -521,38 +564,41 @@ export async function runAgenticChat(options: RunChatOptions): Promise<ChatMessa
   return assistantMessage;
 }
 
-interface OllamaRoundResult {
-  rawContent: string;
-  toolCalls: OllamaToolCall[];
-  stats?: MessageStats;
+export function buildOllamaOptions(settings) {
+  const opts = {};
+  if (settings.temperature !== null && settings.temperature !== undefined && settings.temperature !== '') {
+    const temp = Number(settings.temperature);
+    if (Number.isFinite(temp)) opts.temperature = temp;
+  }
+  if (settings.topP !== null && settings.topP !== undefined && settings.topP !== '') {
+    const topP = Number(settings.topP);
+    if (Number.isFinite(topP)) opts.top_p = topP;
+  }
+  const numCtx = Number(settings.numCtx);
+  if (Number.isFinite(numCtx) && numCtx > 0) {
+    opts.num_ctx = Math.round(numCtx);
+  }
+  return Object.keys(opts).length > 0 ? opts : undefined;
 }
 
-async function streamSingleOllamaRound(params: {
-  host: string;
-  model: string;
-  messages: OllamaWireMessage[];
-  settings: AppSettings;
-  includeTools: boolean;
-  signal?: AbortSignal;
-  onContent: (delta: string) => void;
-  onThinking: (delta: string) => void;
-}): Promise<OllamaRoundResult> {
-  const { host, model, messages, settings, includeTools, signal, onContent, onThinking } = params;
-
-  const payload: Record<string, unknown> = {
+async function streamSingleOllamaRound({
+  host,
+  model,
+  messages,
+  settings,
+  includeTools,
+  signal,
+  onContent,
+  onThinking,
+}) {
+  const options = buildOllamaOptions(settings);
+  const payload = {
     model,
     messages,
     stream: true,
-    options: {
-      temperature: settings.temperature,
-      top_p: settings.topP,
-      num_ctx: settings.numCtx,
-    },
+    ...(options ? { options } : {}),
   };
-
-  if (includeTools) {
-    payload.tools = OLLAMA_TOOLS;
-  }
+  if (includeTools) payload.tools = OLLAMA_TOOLS;
 
   const res = await fetch(`${host}/api/chat`, {
     method: 'POST',
@@ -567,7 +613,7 @@ async function streamSingleOllamaRound(params: {
       const errBody = await res.text();
       if (errBody) {
         try {
-          const parsed = JSON.parse(errBody) as { error?: string };
+          const parsed = JSON.parse(errBody);
           errorMsg = parsed.error || errBody;
         } catch {
           errorMsg = errBody;
@@ -578,24 +624,16 @@ async function streamSingleOllamaRound(params: {
     }
     throw new Error(errorMsg);
   }
-
-  if (!res.body) {
-    throw new Error('Ollama returned an empty stream.');
-  }
+  if (!res.body) throw new Error('Ollama returned an empty stream.');
 
   const thinkParser = new ThinkTagStreamParser();
-  const toolCalls: OllamaToolCall[] = [];
+  const toolCalls = [];
   let rawContent = '';
-  let stats: MessageStats | undefined;
+  let stats;
 
-  for await (const chunk of readNdjsonStream<OllamaChatChunk>(res.body, signal)) {
-    if (chunk.error) {
-      throw new Error(chunk.error);
-    }
-
-    if (chunk.message?.thinking) {
-      onThinking(chunk.message.thinking);
-    }
+  for await (const chunk of readNdjsonStream(res.body, signal)) {
+    if (chunk.error) throw new Error(chunk.error);
+    if (chunk.message?.thinking) onThinking(chunk.message.thinking);
 
     if (chunk.message?.content) {
       rawContent += chunk.message.content;
@@ -604,7 +642,7 @@ async function streamSingleOllamaRound(params: {
       if (split.content) onContent(split.content);
     }
 
-    if (chunk.message?.tool_calls && chunk.message.tool_calls.length > 0) {
+    if (Array.isArray(chunk.message?.tool_calls) && chunk.message.tool_calls.length > 0) {
       toolCalls.push(...chunk.message.tool_calls);
     }
 
@@ -635,14 +673,16 @@ async function streamSingleOllamaRound(params: {
   return { rawContent, toolCalls, stats };
 }
 
-function parseToolArgs(raw: Record<string, unknown> | string | undefined): Record<string, unknown> {
+function parseFocus(value) {
+  return value === 'links' || value === 'tables' ? value : 'markdown';
+}
+
+function parseToolArgs(raw) {
   if (!raw) return {};
   if (typeof raw === 'string') {
     try {
       const parsed = JSON.parse(raw);
-      return typeof parsed === 'object' && parsed !== null
-        ? (parsed as Record<string, unknown>)
-        : {};
+      return typeof parsed === 'object' && parsed !== null ? parsed : {};
     } catch {
       return {};
     }

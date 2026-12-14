@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#09090b" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="tchat" />
+    <meta name="format-detection" content="telephone=no" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>tchat — Local Ollama Chat</title>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+      <!-- Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="Conversations">
+        <div class="sidebar-header">
+          <div class="brand">
+            <div class="brand-icon">&gt;_</div>
+            <div class="brand-meta">
+              <div class="brand-title">tchat</div>
+              <div id="ollama-status-pill" class="status-line">
+                <span class="dot dot-muted"></span>
+                <span>Connecting…</span>
+              </div>
+            </div>
+          </div>
+          <button id="sidebar-close-btn" class="icon-btn mobile-only" type="button" title="Close sidebar" aria-label="Close sidebar"></button>
+        </div>
+
+        <div class="sidebar-controls">
+          <button id="new-chat-btn" class="btn btn-primary btn-full" type="button"></button>
+          <div class="search-wrap">
+            <span id="chat-search-icon" class="search-icon"></span>
+            <input
+              id="chat-search-input"
+              class="input input-sm"
+              type="search"
+              placeholder="Search chats &amp; messages…"
+              autocomplete="off"
+            />
+          </div>
+        </div>
+
+        <div id="chat-list" class="chat-list"></div>
+
+        <div class="sidebar-footer">
+          <button id="sidebar-models-btn" class="sidebar-action" type="button"></button>
+          <button id="sidebar-settings-btn" class="sidebar-action" type="button"></button>
+          <div id="tailscale-badge" class="tailscale-badge hidden"></div>
+        </div>
+      </aside>
+
+      <!-- Main Column -->
+      <div id="main-col" class="main-col">
+        <div id="drop-overlay" class="drop-overlay hidden">
+          <div class="drop-card">
+            <div id="drop-icon" class="drop-icon"></div>
+            <div class="drop-title">Drop files to attach</div>
+            <div class="drop-sub">Images (vision), PDF, Word (.docx), Excel (.xlsx), CSV, Markdown &amp; code</div>
+          </div>
+        </div>
+
+        <!-- Top Header -->
+        <header class="topbar">
+          <div class="topbar-left">
+            <button id="menu-btn" class="icon-btn" type="button" title="Toggle sidebar" aria-label="Toggle sidebar"></button>
+            <div id="model-picker-wrap" class="model-picker-wrap">
+              <button id="model-picker-btn" class="model-picker-btn" type="button"></button>
+              <div id="model-dropdown" class="dropdown hidden"></div>
+            </div>
+          </div>
+
+          <div class="topbar-right">
+            <div id="search-mode-group" class="segmented" role="group" aria-label="Web search mode">
+              <button type="button" data-mode="auto" class="seg-btn active" title="Auto native tools + fallback">Auto</button>
+              <button type="button" data-mode="always" class="seg-btn" title="Always search web">Web</button>
+              <button type="button" data-mode="off" class="seg-btn" title="Offline local only">Off</button>
+            </div>
+            <button id="refresh-btn" class="icon-btn" type="button" title="Refresh Ollama"></button>
+            <button id="header-models-btn" class="icon-btn" type="button" title="Models & Pull"></button>
+            <button id="header-settings-btn" class="icon-btn" type="button" title="Settings"></button>
+          </div>
+        </header>
+
+        <div id="fallback-banner" class="banner hidden">
+          <span id="fallback-banner-text"></span>
+          <button id="fallback-banner-close" class="banner-close" type="button">Dismiss</button>
+        </div>
+
+        <!-- Chat Canvas -->
+        <main id="chat-scroll" class="chat-scroll">
+          <div id="chat-canvas" class="chat-canvas"></div>
+        </main>
+
+        <!-- Composer -->
+        <footer class="composer-bar">
+          <div class="composer-inner">
+            <input
+              id="file-input"
+              type="file"
+              multiple
+              accept="image/*,.pdf,.docx,.xlsx,.csv,.tsv,.txt,.md,.markdown,.json,.jsonl,.yaml,.yml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.py,.go,.rs,.java,.c,.cpp,.sql,.sh,.log"
+              class="hidden"
+            />
+            <div id="upload-error" class="inline-error hidden"></div>
+            <div class="composer-box">
+              <div id="pending-attachments" class="pending-attachments hidden"></div>
+              <textarea
+                id="composer-input"
+                class="composer-textarea"
+                rows="1"
+                placeholder="Message local Ollama… (attach or paste images, PDFs, docs)"
+              ></textarea>
+              <div class="composer-actions">
+                <div class="composer-meta">
+                  <button id="attach-btn" class="chip-btn" type="button" title="Attach files or photos"></button>
+                  <span id="search-chip" class="meta-pill"></span>
+                </div>
+                <div class="composer-send-wrap">
+                  <button id="send-btn" class="send-btn" type="button" title="Send message" aria-label="Send message"></button>
+                  <button id="stop-btn" class="stop-btn hidden" type="button" title="Stop generation">Stop</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </footer>
+      </div>
+    </div>
+
+    <!-- Modal Overlay -->
+    <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true"></div>
+
+    <!-- Optional Auth Unlock Screen -->
+    <div id="auth-screen" class="auth-screen hidden">
+      <form id="auth-form" class="auth-card">
+        <div class="brand-icon auth-logo">&gt;_</div>
+        <h1>Unlock tchat</h1>
+        <p>Enter your configured access token to continue.</p>
+        <input
+          id="auth-token-input"
+          class="input"
+          type="password"
+          placeholder="Access token"
+          autocomplete="current-password"
+          required
+        />
+        <div id="auth-error" class="inline-error hidden"></div>
+        <button id="auth-submit-btn" class="btn btn-primary btn-full" type="submit">Unlock</button>
+      </form>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

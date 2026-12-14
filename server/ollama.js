@@ -1,16 +1,7 @@
-import * as cheerio from 'cheerio';
-import type {
-  LibraryModel,
-  LibrarySearchResponse,
-  OllamaModel,
-  OllamaRunningModel,
-  OllamaStatusResponse,
-  PullProgressEvent,
-  RecommendedModel,
-} from '../shared/types.js';
+import { decodeHtmlEntities, stripHtmlTags } from './htmlExtract.js';
 import { normalizeOllamaUrl } from './storage.js';
 
-export const RECOMMENDED_MODELS: RecommendedModel[] = [
+export const RECOMMENDED_MODELS = [
   {
     name: 'gemma4:e4b',
     label: 'Gemma 4 E4B',
@@ -100,55 +91,52 @@ export const RECOMMENDED_MODELS: RecommendedModel[] = [
   },
 ];
 
-interface LibraryCacheEntry {
-  expiresAt: number;
-  data: LibrarySearchResponse;
-}
-
-const libraryCache = new Map<string, LibraryCacheEntry>();
+const libraryCache = new Map();
 const LIBRARY_CACHE_TTL_MS = 5 * 60 * 1000;
 
-export function parseOllamaLibraryHtml(html: string): LibraryModel[] {
-  const $ = cheerio.load(html);
-  const models: LibraryModel[] = [];
-  const seen = new Set<string>();
+export function parseOllamaLibraryHtml(html) {
+  const models = [];
+  const seen = new Set();
+  const cardRe = /<a\b[^>]*href="\/library\/([^"/?#]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
 
-  $('a[href^="/library/"]').each((_, el) => {
-    const $a = $(el);
-    const href = ($a.attr('href') || '').trim();
-    const nameFromHref = href.replace(/^\/library\//, '').split('/')[0];
-    const name = ($a.find('h2').first().text().trim() || nameFromHref).trim();
-    if (!name || seen.has(name)) return;
+  while ((m = cardRe.exec(String(html || ''))) !== null) {
+    const slug = decodeHtmlEntities(m[1]).trim();
+    const inner = m[2];
+    const h2Match = /<h2\b[^>]*>([\s\S]*?)<\/h2>/i.exec(inner);
+    const name = (h2Match ? stripHtmlTags(h2Match[1]) : slug).trim();
+    if (!name || seen.has(name)) continue;
     seen.add(name);
 
-    const description = $a.find('p').first().text().replace(/\s+/g, ' ').trim();
-    const updatedEl = $a.find('span[title^="Updated"]').first();
-    const updated = updatedEl.text().trim() || undefined;
-    const updatedTitle = updatedEl.attr('title') || undefined;
+    const descMatch = /<p\b[^>]*>([\s\S]*?)<\/p>/i.exec(inner);
+    const description = descMatch ? stripHtmlTags(descMatch[1]) : '';
 
-    const pullsEl = $a.find('span[title$="downloads"]').first();
-    const pulls = pullsEl.text().trim() || undefined;
+    const updMatch = /<span\b[^>]*title="(Updated[^"]*)"[^>]*>([\s\S]*?)<\/span>/i.exec(inner);
+    const updatedTitle = updMatch ? decodeHtmlEntities(updMatch[1]).trim() : undefined;
+    const updated = updMatch ? stripHtmlTags(updMatch[2]) || undefined : undefined;
 
-    const capabilities: string[] = [];
-    $a.find('span.text-indigo-600').each((__, cap) => {
-      const text = $(cap).text().trim().toLowerCase();
-      if (text && !capabilities.includes(text)) {
-        capabilities.push(text);
-      }
-    });
+    const pullsMatch = /<span\b[^>]*title="[^"]*downloads"[^>]*>([\s\S]*?)<\/span>/i.exec(inner);
+    const pulls = pullsMatch ? stripHtmlTags(pullsMatch[1]) || undefined : undefined;
 
-    const isCloud = $a
-      .find('span.text-cyan-500')
-      .toArray()
-      .some((s) => $(s).text().trim().toLowerCase() === 'cloud');
+    const capabilities = [];
+    const capRe = /<span\b[^>]*class="[^"]*text-indigo-600[^"]*"[^>]*>([\s\S]*?)<\/span>/gi;
+    let cm;
+    while ((cm = capRe.exec(inner)) !== null) {
+      const cap = stripHtmlTags(cm[1]).toLowerCase();
+      if (cap && !capabilities.includes(cap)) capabilities.push(cap);
+    }
 
-    const sizes: string[] = [];
-    $a.find('span.text-blue-600').each((__, sz) => {
-      const text = $(sz).text().trim();
-      if (text && !sizes.includes(text)) {
-        sizes.push(text);
-      }
-    });
+    const isCloud = /<span\b[^>]*class="[^"]*text-cyan-500[^"]*"[^>]*>\s*cloud\s*<\/span>/i.test(
+      inner,
+    );
+
+    const sizes = [];
+    const sizeRe = /<span\b[^>]*class="[^"]*text-blue-600[^"]*"[^>]*>([\s\S]*?)<\/span>/gi;
+    let sm;
+    while ((sm = sizeRe.exec(inner)) !== null) {
+      const sz = stripHtmlTags(sm[1]);
+      if (sz && !sizes.includes(sz)) sizes.push(sz);
+    }
 
     const isCloudOnly = isCloud && !pulls && sizes.length === 0;
 
@@ -164,71 +152,59 @@ export function parseOllamaLibraryHtml(html: string): LibraryModel[] {
       isCloudOnly,
       url: `https://ollama.com/library/${encodeURIComponent(name)}`,
     });
-  });
+  }
 
   return models;
 }
 
-export async function fetchOllamaLibrary(options: {
-  query?: string;
-  category?: string;
-  sort?: 'popular' | 'newest';
-  includeCloudOnly?: boolean;
-}): Promise<LibrarySearchResponse> {
-  const query = (options.query || '').trim();
-  const category = (options.category || '').trim().toLowerCase();
-  const sort = options.sort === 'newest' ? 'newest' : 'popular';
-  const includeCloudOnly = Boolean(options.includeCloudOnly);
+export async function fetchOllamaLibrary({
+  query = '',
+  category = '',
+  sort = 'popular',
+  includeCloudOnly = false,
+} = {}) {
+  const cleanQuery = query.trim();
+  const cleanCat = category.trim().toLowerCase();
+  const cleanSort = sort === 'newest' ? 'newest' : 'popular';
+  const cacheKey = `${cleanQuery}|${cleanCat}|${cleanSort}|${Boolean(includeCloudOnly)}`;
 
-  const cacheKey = `${query}|${category}|${sort}|${includeCloudOnly}`;
   const cached = libraryCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data;
   }
 
   const params = new URLSearchParams();
-  if (query) params.set('q', query);
-  if (category && ['tools', 'thinking', 'vision', 'embedding'].includes(category)) {
-    params.set('c', category);
+  if (cleanQuery) params.set('q', cleanQuery);
+  if (['tools', 'thinking', 'vision', 'embedding'].includes(cleanCat)) {
+    params.set('c', cleanCat);
   }
-  params.set('o', sort);
+  params.set('o', cleanSort);
 
   try {
     const res = await fetch(`https://ollama.com/search?${params.toString()}`, {
       headers: {
-        'User-Agent': 'tchat-local-ollama-ui/1.0',
+        'User-Agent': 'tchat-local-ollama-ui/2.0',
         Accept: 'text/html',
       },
       signal: AbortSignal.timeout(8000),
     });
-
-    if (!res.ok) {
-      throw new Error(`ollama.com returned HTTP ${res.status}`);
-    }
+    if (!res.ok) throw new Error(`ollama.com returned HTTP ${res.status}`);
 
     const html = await res.text();
     let models = parseOllamaLibraryHtml(html);
-
     if (!includeCloudOnly) {
       models = models.filter((m) => !m.isCloudOnly);
     }
 
-    const result: LibrarySearchResponse = {
-      source: 'live',
-      models,
-    };
-    libraryCache.set(cacheKey, {
-      expiresAt: Date.now() + LIBRARY_CACHE_TTL_MS,
-      data: result,
-    });
+    const result = { source: 'live', models };
+    libraryCache.set(cacheKey, { expiresAt: Date.now() + LIBRARY_CACHE_TTL_MS, data: result });
     return result;
   } catch (err) {
-    // Graceful offline fallback using our current curated catalog
-    const qLower = query.toLowerCase();
-    const fallbackModels: LibraryModel[] = RECOMMENDED_MODELS.filter((r) => {
-      if (category === 'tools' && !r.supportsTools) return false;
-      if (category === 'thinking' && !r.supportsThinking) return false;
-      if (category === 'vision' && !r.supportsVision) return false;
+    const qLower = cleanQuery.toLowerCase();
+    const fallbackModels = RECOMMENDED_MODELS.filter((r) => {
+      if (cleanCat === 'tools' && !r.supportsTools) return false;
+      if (cleanCat === 'thinking' && !r.supportsThinking) return false;
+      if (cleanCat === 'vision' && !r.supportsVision) return false;
       if (qLower) {
         return (
           r.name.toLowerCase().includes(qLower) ||
@@ -259,25 +235,15 @@ export async function fetchOllamaLibrary(options: {
   }
 }
 
-export async function getOllamaStatus(baseUrl: string): Promise<OllamaStatusResponse> {
+export async function getOllamaStatus(baseUrl) {
   const host = normalizeOllamaUrl(baseUrl);
   try {
-    const res = await fetch(`${host}/api/version`, {
-      signal: AbortSignal.timeout(3500),
-    });
+    const res = await fetch(`${host}/api/version`, { signal: AbortSignal.timeout(3500) });
     if (!res.ok) {
-      return {
-        connected: false,
-        baseUrl: host,
-        error: `Ollama returned HTTP ${res.status}`,
-      };
+      return { connected: false, baseUrl: host, error: `Ollama returned HTTP ${res.status}` };
     }
-    const data = (await res.json()) as { version?: string };
-    return {
-      connected: true,
-      baseUrl: host,
-      version: data.version,
-    };
+    const data = await res.json();
+    return { connected: true, baseUrl: host, version: data.version };
   } catch (err) {
     return {
       connected: false,
@@ -287,36 +253,27 @@ export async function getOllamaStatus(baseUrl: string): Promise<OllamaStatusResp
   }
 }
 
-export async function listOllamaModels(baseUrl: string): Promise<OllamaModel[]> {
+export async function listOllamaModels(baseUrl) {
   const host = normalizeOllamaUrl(baseUrl);
-  const res = await fetch(`${host}/api/tags`, {
-    signal: AbortSignal.timeout(5000),
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch Ollama models (HTTP ${res.status})`);
-  }
-  const data = (await res.json()) as { models?: OllamaModel[] };
+  const res = await fetch(`${host}/api/tags`, { signal: AbortSignal.timeout(5000) });
+  if (!res.ok) throw new Error(`Failed to fetch Ollama models (HTTP ${res.status})`);
+  const data = await res.json();
   return data.models ?? [];
 }
 
-export async function listRunningOllamaModels(baseUrl: string): Promise<OllamaRunningModel[]> {
+export async function listRunningOllamaModels(baseUrl) {
   const host = normalizeOllamaUrl(baseUrl);
   try {
-    const res = await fetch(`${host}/api/ps`, {
-      signal: AbortSignal.timeout(4000),
-    });
+    const res = await fetch(`${host}/api/ps`, { signal: AbortSignal.timeout(4000) });
     if (!res.ok) return [];
-    const data = (await res.json()) as { models?: OllamaRunningModel[] };
+    const data = await res.json();
     return data.models ?? [];
   } catch {
     return [];
   }
 }
 
-export async function showOllamaModel(
-  baseUrl: string,
-  model: string,
-): Promise<Record<string, unknown>> {
+export async function showOllamaModel(baseUrl, model) {
   const host = normalizeOllamaUrl(baseUrl);
   const res = await fetch(`${host}/api/show`, {
     method: 'POST',
@@ -328,10 +285,10 @@ export async function showOllamaModel(
     const text = await res.text().catch(() => '');
     throw new Error(text || `Failed to inspect model "${model}" (HTTP ${res.status})`);
   }
-  return (await res.json()) as Record<string, unknown>;
+  return res.json();
 }
 
-export async function deleteOllamaModel(baseUrl: string, model: string): Promise<void> {
+export async function deleteOllamaModel(baseUrl, model) {
   const host = normalizeOllamaUrl(baseUrl);
   const res = await fetch(`${host}/api/delete`, {
     method: 'DELETE',
@@ -345,7 +302,7 @@ export async function deleteOllamaModel(baseUrl: string, model: string): Promise
   }
 }
 
-export async function unloadOllamaModel(baseUrl: string, model: string): Promise<void> {
+export async function unloadOllamaModel(baseUrl, model) {
   const host = normalizeOllamaUrl(baseUrl);
   const res = await fetch(`${host}/api/generate`, {
     method: 'POST',
@@ -359,12 +316,7 @@ export async function unloadOllamaModel(baseUrl: string, model: string): Promise
   }
 }
 
-export async function streamPullOllamaModel(
-  baseUrl: string,
-  model: string,
-  onProgress: (event: PullProgressEvent) => void,
-  signal?: AbortSignal,
-): Promise<void> {
+export async function streamPullOllamaModel(baseUrl, model, onProgress, signal) {
   const host = normalizeOllamaUrl(baseUrl);
   const res = await fetch(`${host}/api/pull`, {
     method: 'POST',
@@ -377,15 +329,10 @@ export async function streamPullOllamaModel(
     const text = await res.text().catch(() => '');
     throw new Error(text || `Ollama pull failed with HTTP ${res.status}`);
   }
+  if (!res.body) throw new Error('Ollama returned an empty response stream');
 
-  if (!res.body) {
-    throw new Error('Ollama returned an empty response stream');
-  }
-
-  for await (const obj of readNdjsonStream<Record<string, unknown>>(res.body, signal)) {
-    if (typeof obj.error === 'string' && obj.error) {
-      throw new Error(obj.error);
-    }
+  for await (const obj of readNdjsonStream(res.body, signal)) {
+    if (typeof obj.error === 'string' && obj.error) throw new Error(obj.error);
     const total = typeof obj.total === 'number' ? obj.total : undefined;
     const completed = typeof obj.completed === 'number' ? obj.completed : undefined;
     const percent =
@@ -404,19 +351,14 @@ export async function streamPullOllamaModel(
   }
 }
 
-export async function* readNdjsonStream<T>(
-  body: ReadableStream<Uint8Array>,
-  signal?: AbortSignal,
-): AsyncGenerator<T, void, unknown> {
+export async function* readNdjsonStream(body, signal) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
 
   try {
     while (true) {
-      if (signal?.aborted) {
-        break;
-      }
+      if (signal?.aborted) break;
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -425,17 +367,13 @@ export async function* readNdjsonStream<T>(
       while (newlineIdx !== -1) {
         const line = buffer.slice(0, newlineIdx).trim();
         buffer = buffer.slice(newlineIdx + 1);
-        if (line) {
-          yield JSON.parse(line) as T;
-        }
+        if (line) yield JSON.parse(line);
         newlineIdx = buffer.indexOf('\n');
       }
     }
 
     const trailing = buffer.trim();
-    if (trailing && !signal?.aborted) {
-      yield JSON.parse(trailing) as T;
-    }
+    if (trailing && !signal?.aborted) yield JSON.parse(trailing);
   } finally {
     reader.releaseLock();
   }
